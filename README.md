@@ -1,6 +1,6 @@
 # GitHub OIDC CloudTrail flow
 
-Browser app that queries AWS CloudTrail for GitHub Actions OIDC assumes and draws a **Sankey** of org → repo → branch/env → IAM role (thicker / deeper teal = more assumes). Vite + TypeScript SPA under [`web/`](web/) — no backend; AWS SDK v3 runs in the browser.
+Browser app that queries AWS CloudTrail for GitHub Actions OIDC assumes and draws a **Sankey** of org → repo → branch/env → primary role → downstream role (thicker / deeper teal = more assumes). Vite + TypeScript SPA under [`web/`](web/) — no backend; AWS SDK v3 runs in the browser.
 
 ## Quick start
 
@@ -10,23 +10,34 @@ npm install
 npm run dev
 ```
 
-Open the printed local URL. Provide:
+Open the printed local URL. Credential modes:
 
-| Field | Notes |
-|-------|--------|
-| Access key / secret | Or paste temporary keys from `aws sts assume-role` |
-| Session token | Optional; recommended |
-| Regions | Dropdown multi-select (comma-separated summary); CloudTrail **Event History is regional** — pick every region where events may appear |
-| Lookback days | 1–90 (API limit ~90 days) |
+| Mode | Notes |
+|------|--------|
+| **Hub + hops** | One access key / secret / session + optional role ARNs (one per line). App `sts:AssumeRole`s into each, then scans hub + hops. |
+| **Accounts file** | Paste or upload JSON/YAML `accounts: […]` (see [`web/public/accounts.example.json`](web/public/accounts.example.json)). |
+| **Single** | One credential set, no hops. |
 
-Credentials stay in memory only and are sent only to `*.amazonaws.com`. Prefer a short-lived session token.
+Shared fields: regions multi-select, lookback days (1–90). Credentials stay in memory only and are sent only to `*.amazonaws.com`. Prefer short-lived session tokens.
+
+### SSO-assisted (no in-browser SSO)
+
+IAM Identity Center login cannot run inside this static SPA (AWS requires a backend for `sso:account:access`). On the hosted site, open **Accounts file** and download `export-sso-accounts.sh` (also at `web/public/scripts/export-sso-accounts.sh`). Then:
+
+```bash
+aws sso login --profile my-sso
+chmod +x export-sso-accounts.sh
+./export-sso-accounts.sh --profile my-sso [--role-name CloudTrailRead]
+```
+
+Paste the printed JSON into **Accounts file**. Or use **Hub + hops** if one SSO permission set can assume audit roles elsewhere.
 
 Then **Scan CloudTrail**. The app:
 
-1. Paginates `LookupEvents` for `AssumeRoleWithWebIdentity` in each selected region
+1. Paginates `LookupEvents` for `AssumeRoleWithWebIdentity` in each selected region (per session)
 2. Keeps events from `token.actions.githubusercontent.com` (GitHub OIDC)
-3. Aggregates by org/repo × branch/env × role
-4. Streams pages into a live ECharts Sankey (`org → repo → branch|env → role`) as assumes arrive; branch/env column toggle; org/repo wildcard filters (`platform*`, `security*`); click for detail; export CSV
+3. Collects primary role ARNs, then paginates `AssumeRole` and keeps calls whose `sessionIssuer` is one of those primaries
+4. Streams into a live ECharts Sankey (`org → repo → branch|env → primary → downstream`); toggle **Show chained roles**; org/repo wildcard filters; click for detail; export CSV
 
 ```bash
 npm run build     # → web/dist (relative asset paths for GitHub Pages)
@@ -44,7 +55,7 @@ Treat the hosted page like any third-party site when pasting AWS credentials —
 
 ## IAM
 
-Minimum for the scan identity:
+Minimum for each scan identity:
 
 ```json
 {
@@ -54,12 +65,14 @@ Minimum for the scan identity:
 }
 ```
 
+Hub hops also need `sts:AssumeRole` on the listed role ARNs (and those roles must trust the hub).
+
 ## Limits
 
-- `LookupEvents` throttles easily (often HTTP 400 `Rate exceeded`). The scanner paces pages (~350ms), backs off with retries + jitter on throttle, and pauses between regions. Progress shows retry waits; Cancel still aborts mid-backoff.
+- `LookupEvents` throttles easily (often HTTP 400 `Rate exceeded`). The scanner paces pages (~350ms), backs off with retries + jitter on throttle, and pauses between regions. Chain (`AssumeRole`) scans cap pages per region (default 40). Progress shows retry waits; Cancel still aborts mid-backoff.
 - Roles appear only if they were **assumed** in the lookback window (no IAM ListRoles in v1).
-- Large graphs cap rare repos / branch-env values / roles into **other** buckets. Flow thickness uses raw assume counts (so bands fill each node); **scroll** over the chart expands vertical spacing (Ctrl/Cmd+scroll zooms; drag pans).
-- Click a Sankey node or flow to focus the bottom list on those leaf paths (`repo → branch/env → role`); **Show all flows** clears the selection.
+- Large graphs cap rare repos / branch-env values / roles / downstream into **other** buckets. Flow thickness uses raw assume counts; **scroll** over the chart expands vertical spacing (Ctrl/Cmd+scroll zooms; drag pans).
+- Click a Sankey node or flow to focus the bottom list; **Show all flows** clears the selection.
 - Do not paste long-lived keys into a page you do not host/trust.
 
 ## Layout
@@ -67,4 +80,5 @@ Minimum for the scan identity:
 | Path | Purpose |
 |------|---------|
 | `web/` | Vite + TypeScript SPA (source, `public/`, package manifests) |
+| `web/public/scripts/export-sso-accounts.sh` | SSO helper (hosted + UI download) |
 | `.github/workflows/` | GitHub Pages build + deploy |

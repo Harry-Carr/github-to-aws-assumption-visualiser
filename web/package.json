@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview --base ./",
-    "test:parse": "npx tsx src/lib/githubIdentity.test.ts && npx tsx src/lib/aggregate.test.ts"
+    "test:parse": "npx tsx src/lib/githubIdentity.test.ts && npx tsx src/lib/aggregate.test.ts && npx tsx src/lib/accountsConfig.test.ts"
   },
   "devDependencies": {
     "tsx": "^4.23.15",
@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-cloudtrail": "^3.1164.0",
+    "@aws-sdk/client-sts": "^3.1173.0",
     "echarts": "^6.1.0"
   }
 }

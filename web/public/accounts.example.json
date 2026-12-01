@@ -1,0 +1,18 @@
+{
+  "accounts": [
+    {
+      "name": "oidc-hub",
+      "aws_access_key_id": "ASIAEXAMPLEHUB",
+      "aws_secret_access_key": "replace-with-secret",
+      "aws_session_token": "replace-with-session-token",
+      "region": "us-east-1"
+    },
+    {
+      "name": "downstream-prod",
+      "aws_access_key_id": "ASIAEXAMPLEDOWN",
+      "aws_secret_access_key": "replace-with-secret",
+      "aws_session_token": "replace-with-session-token",
+      "regions": ["eu-west-1", "eu-west-2"]
+    }
+  ]
+}
