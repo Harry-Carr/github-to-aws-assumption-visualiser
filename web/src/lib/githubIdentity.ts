@@ -149,10 +149,104 @@ export function roleFromEvent(event: Record<string, unknown>): {
     (event.requestParameters as Record<string, unknown> | undefined) || {};
   const roleArn = String(request.roleArn || "");
   if (!roleArn) return null;
-  const roleName = roleArn.includes("/")
-    ? roleArn.slice(roleArn.lastIndexOf("/") + 1)
-    : roleArn;
-  return { roleArn, roleName };
+  return { roleArn, roleName: roleNameFromArn(roleArn) };
+}
+
+/** Account id from IAM/STS ARN (`arn:aws:iam::123:role/x`). */
+export function accountIdFromArn(arn: string): string {
+  const parts = arn.split(":");
+  return parts.length >= 5 ? parts[4]! : "";
+}
+
+/** Role name from IAM role ARN or STS assumed-role ARN. */
+export function roleNameFromArn(arn: string): string {
+  if (!arn.includes("/")) return arn;
+  // arn:aws:sts::ACCT:assumed-role/RoleName/session → RoleName
+  const assumed = /:assumed-role\/([^/]+)\//.exec(arn);
+  if (assumed) return assumed[1]!;
+  return arn.slice(arn.lastIndexOf("/") + 1);
+}
+
+/**
+ * IAM role ARN from an AssumedRole CloudTrail identity.
+ * Prefers sessionIssuer.arn; falls back to reconstructing from userIdentity.arn.
+ */
+export function sourceRoleArnFromAssumedIdentity(
+  event: Record<string, unknown>,
+): string | null {
+  const user = (event.userIdentity as Record<string, unknown> | undefined) || {};
+  const sessionContext =
+    (user.sessionContext as Record<string, unknown> | undefined) || {};
+  const sessionIssuer =
+    (sessionContext.sessionIssuer as Record<string, unknown> | undefined) || {};
+  const issuerArn = String(sessionIssuer.arn || "");
+  if (issuerArn.includes(":role/")) return issuerArn;
+
+  const userArn = String(user.arn || "");
+  const match = /^arn:aws:sts::(\d+):assumed-role\/([^/]+)\//.exec(userArn);
+  if (match) {
+    return `arn:aws:iam::${match[1]}:role/${match[2]}`;
+  }
+  return null;
+}
+
+function eventTimeFrom(event: Record<string, unknown>): string | null {
+  if (typeof event.eventTime === "string") return event.eventTime;
+  if (event.eventTime != null) return String(event.eventTime);
+  return null;
+}
+
+export type ParsedChainAssume = {
+  sourceRoleArn: string;
+  sourceRoleName: string;
+  sourceAccountId: string;
+  targetRoleArn: string;
+  targetRoleName: string;
+  targetAccountId: string;
+  sessionName: string | null;
+  eventTime: string | null;
+  region?: string;
+};
+
+/**
+ * Parse a CloudTrail AssumeRole event where the caller is already an AssumedRole
+ * (role chaining). Does not require GitHub OIDC — filter by primary ARN set later.
+ */
+export function parseChainAssumeEvent(
+  event: Record<string, unknown>,
+): ParsedChainAssume | null {
+  const user = (event.userIdentity as Record<string, unknown> | undefined) || {};
+  if (String(user.type || "") !== "AssumedRole") return null;
+
+  const sourceRoleArn = sourceRoleArnFromAssumedIdentity(event);
+  if (!sourceRoleArn) return null;
+
+  const target = roleFromEvent(event);
+  if (!target) return null;
+  if (target.roleArn === sourceRoleArn) return null;
+
+  const request =
+    (event.requestParameters as Record<string, unknown> | undefined) || {};
+  const sessionContext =
+    (user.sessionContext as Record<string, unknown> | undefined) || {};
+  const sessionIssuer =
+    (sessionContext.sessionIssuer as Record<string, unknown> | undefined) || {};
+
+  return {
+    sourceRoleArn,
+    sourceRoleName: roleNameFromArn(sourceRoleArn),
+    sourceAccountId:
+      accountIdFromArn(sourceRoleArn) ||
+      String(sessionIssuer.accountId || ""),
+    targetRoleArn: target.roleArn,
+    targetRoleName: target.roleName,
+    targetAccountId: accountIdFromArn(target.roleArn),
+    sessionName:
+      typeof request.roleSessionName === "string"
+        ? request.roleSessionName
+        : null,
+    eventTime: eventTimeFrom(event),
+  };
 }
 
 export function parseAssumeEvent(
@@ -165,12 +259,6 @@ export function parseAssumeEvent(
   if (!repoFull || !repoFull.includes("/")) return null;
   const [org, repo] = repoFull.split("/", 2);
   const subject = subFromCloudTrailEvent(event);
-  const eventTime =
-    typeof event.eventTime === "string"
-      ? event.eventTime
-      : event.eventTime != null
-        ? String(event.eventTime)
-        : null;
 
   return {
     roleArn: role.roleArn,
@@ -182,6 +270,6 @@ export function parseAssumeEvent(
     environment: parseEnvironmentFromSub(subject),
     workflow: workflowFromEvent(event),
     subject,
-    eventTime,
+    eventTime: eventTimeFrom(event),
   };
 }

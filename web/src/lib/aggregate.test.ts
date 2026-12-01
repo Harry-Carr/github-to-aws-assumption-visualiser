@@ -6,9 +6,10 @@ import {
   matchWildcard,
   resolveMid,
   tableRowsFromPaths,
+  valuesPassFilter,
   type FilterState,
 } from "./aggregate";
-import type { ParsedAssume } from "./githubIdentity";
+import type { ParsedAssume, ParsedChainAssume } from "./githubIdentity";
 
 function row(partial: Partial<ParsedAssume>): ParsedAssume {
   return {
@@ -52,7 +53,6 @@ const both = row({ branch: "main", environment: "prod" });
 assert(resolveMid(both, "branch").label === "main", "prefer branch when selected");
 assert(resolveMid(both, "environment").label === "prod", "prefer env when selected");
 
-// Aggregation: org→repo link sums all leaf paths (12+1=13)
 assert(matchWildcard("", "x"), "empty pattern matches");
 assert(matchWildcard("platform*", "platform-prod"), "prefix *");
 assert(matchWildcard("*platform", "my-platform"), "suffix *");
@@ -61,14 +61,27 @@ assert(!matchWildcard("platform*", "prod-platform"), "prefix reject");
 assert(matchWildcard("Acme", "acme"), "exact case-insensitive");
 assert(!matchWildcard("Acme", "AcmeCorp"), "exact no partial without *");
 
+assert(valuesPassFilter("!*security", ["api-security"]) === false, "!*security drops …security");
+assert(valuesPassFilter("!*security", ["ledger"]) === true, "!*security keeps ledger");
+assert(valuesPassFilter("!*security", ["security-tools"]) === true, "!*security keeps prefix security-");
+assert(
+  valuesPassFilter("!*security", ["demo", "acme/api-security"]) === false,
+  "!*security drops when full name matches",
+);
+assert(valuesPassFilter("!", ["x"]) === true, "bare ! is no filter");
+assert(valuesPassFilter("platform*", ["platform-prod"]) === true, "positive still works");
+
 const filters: FilterState = {
   org: "",
   repo: "",
   role: "",
   minCount: 1,
-  hideUnknownMid: false,
+  maxCount: null,
   midStage: "environment",
+  showChains: true,
 };
+const roleA = "arn:aws:iam::1:role/role-a";
+const roleB = "arn:aws:iam::1:role/role-b";
 const rows: ParsedAssume[] = [
   ...Array.from({ length: 12 }, () =>
     row({
@@ -77,7 +90,7 @@ const rows: ParsedAssume[] = [
       repoFull: "SynkySoftware/demo",
       environment: "dev",
       roleName: "role-a",
-      roleArn: "arn:aws:iam::1:role/role-a",
+      roleArn: roleA,
     }),
   ),
   row({
@@ -86,7 +99,7 @@ const rows: ParsedAssume[] = [
     repoFull: "SynkySoftware/demo",
     environment: "dev",
     roleName: "role-b",
-    roleArn: "arn:aws:iam::1:role/role-b",
+    roleArn: roleB,
   }),
 ];
 const model = buildSankey(rows, filters);
@@ -103,11 +116,11 @@ const leaf = detailForSelection(
   model,
   "link",
   "environment:SynkySoftware/demo:dev",
-  "role:role-a",
+  `role:${roleA}`,
 );
 assert(leaf?.count === 12, `leaf link should be 12, got ${leaf?.count}`);
 
-const rolePaths = matchingPaths(model, "node", "role:role-a");
+const rolePaths = matchingPaths(model, "node", `role:${roleA}`);
 assert(rolePaths.length >= 1, "matchingPaths returns role paths");
 assert(
   rolePaths.every((p) => p.roleName === "role-a"),
@@ -115,11 +128,11 @@ assert(
 );
 const roleRows = tableRowsFromPaths(rolePaths);
 assert(roleRows[0]?.roleName === "role-a", "tableRowsFromPaths keeps role");
-const keys = graphKeysForSelection(model, "node", "role:role-a");
-assert(keys.nodeIds.has("role:role-a"), "graphKeys includes role node");
+const keys = graphKeysForSelection(model, "node", `role:${roleA}`);
+assert(keys.nodeIds.has(`role:${roleA}`), "graphKeys includes role node");
 assert(keys.linkKeys.size >= 1, "graphKeys includes path edges");
 
-// High-cardinality mid collapse: keep top mids, roll rest into other
+// High-cardinality mid collapse
 const busyFilters: FilterState = { ...filters, midStage: "branch", minCount: 1 };
 const busyRows: ParsedAssume[] = [];
 for (let i = 0; i < 20; i++) {
@@ -170,6 +183,85 @@ assert(
 assert(
   !byRepo.nodes.some((n) => n.id === "repo:other/misc"),
   "repo *platform* drops misc",
+);
+
+// Chained roles: primary → downstream column
+const primaryArn = "arn:aws:iam::111:role/gha";
+const downArn = "arn:aws:iam::222:role/deploy-prod";
+const chainRows: ParsedAssume[] = Array.from({ length: 10 }, () =>
+  row({
+    org: "acme",
+    repo: "app",
+    repoFull: "acme/app",
+    environment: "prod",
+    roleName: "gha",
+    roleArn: primaryArn,
+  }),
+);
+const chainEvents: ParsedChainAssume[] = [
+  ...Array.from({ length: 6 }, () => ({
+    sourceRoleArn: primaryArn,
+    sourceRoleName: "gha",
+    sourceAccountId: "111",
+    targetRoleArn: downArn,
+    targetRoleName: "deploy-prod",
+    targetAccountId: "222",
+    sessionName: "s",
+    eventTime: "2026-01-01T00:00:00Z",
+  })),
+  ...Array.from({ length: 4 }, () => ({
+    sourceRoleArn: primaryArn,
+    sourceRoleName: "gha",
+    sourceAccountId: "111",
+    targetRoleArn: "arn:aws:iam::222:role/other",
+    targetRoleName: "other",
+    targetAccountId: "222",
+    sessionName: "s",
+    eventTime: "2026-01-01T00:00:00Z",
+  })),
+];
+const chained = buildSankey(chainRows, filters, chainEvents);
+assert(
+  chained.nodes.some((n) => n.depth === 4 && n.id === `chain:${downArn}`),
+  "downstream column present",
+);
+assert(
+  chained.links.some(
+    (l) => l.source === `role:${primaryArn}` && l.target === `chain:${downArn}`,
+  ),
+  "primary→downstream link",
+);
+const chainDetail = detailForSelection(
+  chained,
+  "link",
+  `role:${primaryArn}`,
+  `chain:${downArn}`,
+);
+assert(chainDetail?.downstreamRoleName === "deploy-prod", "detail has downstream");
+assert(
+  (chainDetail?.count ?? 0) >= 1,
+  "proportional chain count attributed",
+);
+
+const noChain = buildSankey(chainRows, { ...filters, showChains: false }, chainEvents);
+assert(
+  !noChain.nodes.some((n) => n.depth === 4),
+  "showChains false hides downstream",
+);
+
+const capped = buildSankey(rows, { ...filters, maxCount: 5 });
+assert(
+  capped.paths.size === 0 ||
+    [...capped.paths.values()].every((p) => p.count <= 5),
+  "maxCount drops fat paths",
+);
+assert(
+  ![...capped.paths.values()].some((p) => p.roleName === "role-a"),
+  "role-a (12) excluded by maxCount 5",
+);
+assert(
+  [...capped.paths.values()].some((p) => p.roleName === "role-b"),
+  "role-b (1) kept by maxCount 5",
 );
 
 console.log("aggregate resolveMid + selection tests ok");

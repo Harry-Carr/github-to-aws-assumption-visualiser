@@ -2,8 +2,11 @@ import {
   isGitHubOidcEvent,
   parseAssumeEvent,
   parseBranchFromSub,
+  parseChainAssumeEvent,
   parseEnvironmentFromSub,
   parseRepoFromSub,
+  roleNameFromArn,
+  sourceRoleArnFromAssumedIdentity,
   workflowFromEvent,
 } from "./githubIdentity";
 
@@ -65,5 +68,83 @@ const nonGh = {
   requestParameters: { roleArn: "arn:aws:iam::1:role/x" },
 };
 assert(parseAssumeEvent(nonGh) === null, "reject non-github");
+
+assert(
+  roleNameFromArn("arn:aws:iam::123456789012:role/gha-deploy") === "gha-deploy",
+  "role name from iam arn",
+);
+assert(
+  roleNameFromArn(
+    "arn:aws:sts::123456789012:assumed-role/gha-deploy/session",
+  ) === "gha-deploy",
+  "role name from sts arn",
+);
+
+const chainEvent = {
+  eventTime: "2026-01-15T12:05:00Z",
+  userIdentity: {
+    type: "AssumedRole",
+    arn: "arn:aws:sts::111122223333:assumed-role/gha-deploy/GitHubActions",
+    sessionContext: {
+      sessionIssuer: {
+        type: "Role",
+        arn: "arn:aws:iam::111122223333:role/gha-deploy",
+        accountId: "111122223333",
+      },
+    },
+  },
+  requestParameters: {
+    roleArn: "arn:aws:iam::444455556666:role/deploy-prod",
+    roleSessionName: "deploy-session",
+  },
+};
+
+assert(
+  sourceRoleArnFromAssumedIdentity(chainEvent) ===
+    "arn:aws:iam::111122223333:role/gha-deploy",
+  "source from sessionIssuer",
+);
+
+const chained = parseChainAssumeEvent(chainEvent);
+assert(chained?.sourceRoleName === "gha-deploy", "chain source name");
+assert(chained?.targetRoleName === "deploy-prod", "chain target name");
+assert(chained?.targetAccountId === "444455556666", "chain target account");
+assert(chained?.sessionName === "deploy-session", "chain session name");
+
+const noIssuer = {
+  userIdentity: {
+    type: "AssumedRole",
+    arn: "arn:aws:sts::111122223333:assumed-role/gha-deploy/sess",
+  },
+  requestParameters: {
+    roleArn: "arn:aws:iam::444455556666:role/deploy-prod",
+  },
+};
+assert(
+  parseChainAssumeEvent(noIssuer)?.sourceRoleArn ===
+    "arn:aws:iam::111122223333:role/gha-deploy",
+  "chain reconstructs source from user arn",
+);
+
+assert(
+  parseChainAssumeEvent({
+    userIdentity: { type: "IAMUser", arn: "arn:aws:iam::1:user/x" },
+    requestParameters: { roleArn: "arn:aws:iam::1:role/y" },
+  }) === null,
+  "reject non-AssumedRole caller",
+);
+
+assert(
+  parseChainAssumeEvent({
+    userIdentity: {
+      type: "AssumedRole",
+      sessionContext: {
+        sessionIssuer: { arn: "arn:aws:iam::1:role/same" },
+      },
+    },
+    requestParameters: { roleArn: "arn:aws:iam::1:role/same" },
+  }) === null,
+  "reject self-assume",
+);
 
 console.log("githubIdentity tests ok");

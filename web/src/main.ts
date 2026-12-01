@@ -1,9 +1,14 @@
 import "./style.css";
-import type { ParsedAssume } from "./lib/githubIdentity";
+import {
+  accountIdFromArn,
+  type ParsedAssume,
+  type ParsedChainAssume,
+} from "./lib/githubIdentity";
 import {
   CLOUDTRAIL_REGIONS,
-  scanGitHubAssumes,
+  scanSessions,
   type AwsCreds,
+  type NamedSession,
 } from "./lib/cloudtrail";
 import {
   buildSankey,
@@ -22,6 +27,11 @@ import {
   type SankeySelection,
 } from "./lib/sankey";
 import { attachViewport, type ViewportHandle } from "./lib/viewport";
+import {
+  parseAccountsText,
+  parseRoleArnList,
+} from "./lib/accountsConfig";
+import { resolveHubSessions } from "./lib/stsAssume";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 
@@ -31,7 +41,9 @@ app.innerHTML = `
     <p class="lede">
       This page queries CloudTrail <code>LookupEvents</code> in
       your browser for GitHub Actions OIDC <code>AssumeRoleWithWebIdentity</code>,
-      then maps <strong>org → repo → branch/env → IAM role</strong>.
+      then maps <strong>org → repo → branch/env → primary role → downstream role</strong>.
+      Downstream means <em>any</em> role those primary roles later assumed
+      (<code>AssumeRole</code> in the trail), not the hop ARNs or accounts you enter for scanning.
     </p>
   </header>
 
@@ -52,23 +64,83 @@ app.innerHTML = `
       <p class="banner" role="note">
         <strong>Credentials stay in memory only</strong> — never stored, never sent
         anywhere except <code>*.amazonaws.com</code>.
-        <br>Prefer a short-lived session
-        token with <code>cloudtrail:LookupEvents</code> only.
+        Prefer short-lived session tokens.
       </p>
+      <div class="cred-modes" role="tablist" aria-label="Credential mode">
+        <button type="button" class="cred-mode is-active" role="tab" aria-selected="true" data-mode="single" id="mode-single">Single</button>
+        <button type="button" class="cred-mode" role="tab" aria-selected="false" data-mode="hub" id="mode-hub">Hub + hops</button>
+        <button type="button" class="cred-mode" role="tab" aria-selected="false" data-mode="accounts" id="mode-accounts">Accounts file</button>
+      </div>
       <form id="scan-form" class="grid-form" autocomplete="off">
-        <label>
-          Access key ID
-          <input id="accessKeyId" name="accessKeyId" required spellcheck="false" />
+        <div class="span-2 span-4 mode-pane" data-mode-pane="single" id="pane-single">
+          <p class="field-hint mode-hint">
+            One credential set for a single account (CloudTrail access only).
+          </p>
+        </div>
+        <div class="span-2 span-4 mode-pane" data-mode-pane="hub" id="pane-hub" hidden>
+          <p class="field-hint mode-hint">
+            One hub identity, then optional role ARNs to <code>sts:AssumeRole</code> into
+            more accounts so those trails can be scanned (hub first, then each hop).
+            Hops are scan access only. They are not the Sankey “downstream role” column.
+          </p>
+        </div>
+        <div class="span-2 span-4 mode-pane" data-mode-pane="accounts" id="pane-accounts" hidden>
+          <p class="field-hint mode-hint">
+            Paste JSON (or simple YAML) with an <code>accounts</code> list of identities
+            used to <em>query</em> CloudTrail. Each account must include <code>region</code>
+            (or <code>regions</code>).
+            Listed accounts are not the downstream roles on the graph.
+            See <a href="./accounts.example.json" download="accounts.example.json">accounts.example.json</a>.
+          </p>
+          <div class="sso-assist span-2 span-4">
+            <p class="field-hint mode-hint">
+              Prefer SSO? Download the helper, run it locally after
+              <code>aws sso login</code>, then paste the JSON below.
+            </p>
+            <a
+              class="secondary download-link"
+              href="./scripts/export-sso-accounts.sh"
+              download="export-sso-accounts.sh"
+              id="download-sso-script"
+            >Download export-sso-accounts.sh</a>
+            <pre class="sso-cmd" aria-label="Example SSO export commands">aws sso login --profile my-sso
+chmod +x export-sso-accounts.sh
+./export-sso-accounts.sh --profile my-sso</pre>
+          </div>
+          <label class="span-2 span-4">
+            Accounts JSON / YAML
+            <textarea id="accountsText" rows="8" spellcheck="false" placeholder='{ "accounts": [ { "name": "…", "aws_access_key_id": "…", … } ] }'></textarea>
+          </label>
+          <label class="file-upload">
+            <span>Or upload file</span>
+            <input type="file" id="accountsFile" accept=".json,.yaml,.yml,application/json,text/yaml,text/plain" />
+          </label>
+        </div>
+        <div class="span-2 span-4 cred-fields" id="cred-fields">
+          <div class="cred-fields-grid">
+            <label>
+              Access key ID
+              <input id="accessKeyId" name="accessKeyId" spellcheck="false" />
+            </label>
+            <label>
+              Secret access key
+              <input id="secretAccessKey" name="secretAccessKey" type="password" spellcheck="false" />
+            </label>
+            <label class="span-2">
+              Session token (optional)
+              <input id="sessionToken" name="sessionToken" spellcheck="false" />
+            </label>
+          </div>
+        </div>
+        <label class="span-2 span-4 hop-fields" id="hop-fields" hidden>
+          Scan hop role ARNs (optional, one per line)
+          <textarea id="hopRoleArns" rows="3" spellcheck="false" placeholder="arn:aws:iam::123456789012:role/CloudTrailRead"></textarea>
         </label>
-        <label>
-          Secret access key
-          <input id="secretAccessKey" name="secretAccessKey" type="password" required spellcheck="false" />
+        <label class="hop-fields" id="external-id-field" hidden>
+          External ID (optional)
+          <input id="externalId" name="externalId" spellcheck="false" />
         </label>
-        <label class="span-2">
-          Session token (optional)
-          <input id="sessionToken" name="sessionToken" spellcheck="false" />
-        </label>
-        <div class="span-2 regions-field">
+        <div class="span-2 regions-field" id="regions-field">
           <span class="regions-label" id="regions-label">Regions</span>
           <div class="regions-dropdown" id="regions-dropdown">
             <button
@@ -110,7 +182,10 @@ app.innerHTML = `
           <span class="progress" id="progress" aria-live="polite"></span>
         </div>
         <p class="iam-hint span-2 span-4">
-          Minimum IAM: <code>cloudtrail:LookupEvents</code> on the scan identity.
+          Minimum IAM: <code>cloudtrail:LookupEvents</code>.
+          Hub hops also need <code>sts:AssumeRole</code> on listed scan role ARNs.
+          SSO: download the export script from <strong>Accounts file</strong> (runs on your machine).
+          Graph downstream roles = trail <code>AssumeRole</code> targets from primary OIDC roles (any role observed), not these scan identities.
         </p>
       </form>
     </div>
@@ -122,28 +197,37 @@ app.innerHTML = `
     </div>
     <div class="filters" id="results-tools" hidden>
       <label>
-        Branch / env column
-        <select id="midStage">
-          <option value="branch">Branch / tag</option>
-          <option value="environment">Environment</option>
-        </select>
-      </label>
-      <label>
-        Org filter
+        <span class="filter-label-row">
+          Org filter
+          <button
+            type="button"
+            class="info-tip"
+            aria-label="Org filter syntax"
+            data-tip="Case-insensitive glob. * matches any characters (platform*, *corp). Prefix with ! to exclude matches (!*corp = all orgs except those ending in corp). Leave empty for all."
+          >i</button>
+        </span>
         <input
           id="orgFilter"
           type="search"
-          placeholder="platform* or *corp"
+          placeholder="platform* or !*corp"
           spellcheck="false"
           autocomplete="off"
         />
       </label>
       <label>
-        Repo filter
+        <span class="filter-label-row">
+          Repo filter
+          <button
+            type="button"
+            class="info-tip"
+            aria-label="Repo filter syntax"
+            data-tip="Case-insensitive glob on short name or org/repo. * matches any characters (*api, security*). Prefix with ! to exclude (!*security = every repo except those ending in security). Leave empty for all."
+          >i</button>
+        </span>
         <input
           id="repoFilter"
           type="search"
-          placeholder="*api or security*"
+          placeholder="*api or !*security"
           spellcheck="false"
           autocomplete="off"
         />
@@ -156,11 +240,35 @@ app.innerHTML = `
         Min path count
         <input id="minCount" type="number" min="1" value="1" />
       </label>
-      <label class="check">
-        <input id="hideUnknownMid" type="checkbox" />
-        Hide unknown branch/env
+      <label>
+        Max path count
+        <input
+          id="maxCount"
+          type="number"
+          min="1"
+          placeholder="No max"
+          title="Leave empty for no upper bound"
+        />
       </label>
-      <button type="button" class="secondary" id="export-csv" disabled>Export CSV</button>
+      <div class="filters-actions">
+        <label class="check">
+          <span class="filter-label-row">
+            <input id="showChains" type="checkbox" checked />
+            Show chained roles
+            <button
+              type="button"
+              class="info-tip"
+              aria-label="What chained roles means"
+              data-tip="When on, the Sankey adds a column for any role a GitHub OIDC primary role later assumed (CloudTrail AssumeRole). That is discovered from the trail, not from hub hop ARNs or the accounts file."
+            >i</button>
+          </span>
+        </label>
+        <label class="check">
+          <input id="hideLabels" type="checkbox" />
+          Hide labels
+        </label>
+        <button type="button" class="secondary" id="export-csv" disabled>Export CSV</button>
+      </div>
     </div>
 
     <div class="sankey-shell">
@@ -216,7 +324,10 @@ app.innerHTML = `
 `;
 
 let assumes: ParsedAssume[] = [];
+let chains: ParsedChainAssume[] = [];
 let didScan = false;
+type CredMode = "hub" | "accounts" | "single";
+let credMode: CredMode = "single";
 let abortCtrl: AbortController | null = null;
 let sankey: ReturnType<typeof createSankey> | null = null;
 let viewport: ViewportHandle | null = null;
@@ -259,9 +370,23 @@ function setFlowSpacing(next: number, rerender = true) {
   flowSpacing = clamped;
   updateViewLabel();
   if (rerender && lastSankeyModel && sankey) {
-    sankey.render(lastSankeyModel, { spacing: flowSpacing });
+    sankey.render(lastSankeyModel, sankeyOpts());
   }
   return true;
+}
+
+function showSankeyLabels(): boolean {
+  return !document.querySelector<HTMLInputElement>("#hideLabels")!.checked;
+}
+
+function sankeyOpts(
+  extra: { selection?: SankeySelection | null } = {},
+): Parameters<NonNullable<typeof sankey>["render"]>[1] {
+  return {
+    spacing: flowSpacing,
+    showLabels: showSankeyLabels(),
+    ...extra,
+  };
 }
 const credsPanel = document.querySelector<HTMLElement>("#creds-panel")!;
 const credsToggle = document.querySelector<HTMLButtonElement>("#creds-toggle")!;
@@ -368,11 +493,59 @@ credsToggle.addEventListener("click", () => {
   setCredsCollapsed(!credsPanel.classList.contains("is-collapsed"));
 });
 
+function setCredMode(mode: CredMode) {
+  credMode = mode;
+  for (const btn of document.querySelectorAll<HTMLButtonElement>(".cred-mode")) {
+    const on = btn.dataset.mode === mode;
+    btn.classList.toggle("is-active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+  }
+  for (const pane of document.querySelectorAll<HTMLElement>("[data-mode-pane]")) {
+    pane.hidden = pane.dataset.modePane !== mode;
+  }
+  const showKeys = mode === "hub" || mode === "single";
+  document.querySelector<HTMLElement>("#cred-fields")!.hidden = !showKeys;
+  const showHops = mode === "hub";
+  for (const el of document.querySelectorAll<HTMLElement>(".hop-fields")) {
+    el.hidden = !showHops;
+    el.classList.toggle("is-mode-hidden", !showHops);
+  }
+  const showRegions = mode !== "accounts";
+  const regionsField = document.querySelector<HTMLElement>("#regions-field")!;
+  regionsField.hidden = !showRegions;
+  regionsField.classList.toggle("is-mode-hidden", !showRegions);
+  if (!showRegions) setRegionsOpen(false);
+  const key = document.querySelector<HTMLInputElement>("#accessKeyId")!;
+  const secret = document.querySelector<HTMLInputElement>("#secretAccessKey")!;
+  key.required = showKeys;
+  secret.required = showKeys;
+}
+
+for (const btn of document.querySelectorAll<HTMLButtonElement>(".cred-mode")) {
+  btn.addEventListener("click", () => {
+    setCredMode((btn.dataset.mode || "single") as CredMode);
+  });
+}
+setCredMode("single");
+
+document
+  .querySelector<HTMLInputElement>("#accountsFile")!
+  .addEventListener("change", async (ev) => {
+    const input = ev.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    document.querySelector<HTMLTextAreaElement>("#accountsText")!.value = text;
+  });
+
 function focusScanForm() {
   setCredsCollapsed(false);
   credsPanel.scrollIntoView({ behavior: "smooth", block: "start" });
-  const key = document.querySelector<HTMLInputElement>("#accessKeyId")!;
-  key.focus();
+  if (credMode === "accounts") {
+    document.querySelector<HTMLTextAreaElement>("#accountsText")!.focus();
+  } else {
+    document.querySelector<HTMLInputElement>("#accessKeyId")!.focus();
+  }
 }
 
 document.querySelector("#flow-empty-scan")!.addEventListener("click", () => {
@@ -421,10 +594,18 @@ function readFilters(): FilterState {
       1,
       Number(document.querySelector<HTMLInputElement>("#minCount")!.value) || 1,
     ),
-    hideUnknownMid:
-      document.querySelector<HTMLInputElement>("#hideUnknownMid")!.checked,
-    midStage: document.querySelector<HTMLSelectElement>("#midStage")!
-      .value as FilterState["midStage"],
+    maxCount: (() => {
+      const raw = document
+        .querySelector<HTMLInputElement>("#maxCount")!
+        .value.trim();
+      if (!raw) return null;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 1 ? Math.floor(n) : null;
+    })(),
+    // Prefer branch/tag; resolveMid falls back to environment when unset.
+    midStage: "branch",
+    showChains:
+      document.querySelector<HTMLInputElement>("#showChains")!.checked,
   };
 }
 
@@ -486,6 +667,7 @@ function setTruncationNote(
         midsCollapsed: number;
         rolesCollapsed: number;
         reposCollapsed: number;
+        downstreamCollapsed: number;
       }
     | undefined,
 ) {
@@ -510,12 +692,18 @@ function setTruncationNote(
   if (truncation.rolesCollapsed) {
     bits.push(`${truncation.rolesCollapsed} roles → other`);
   }
+  if (truncation.downstreamCollapsed) {
+    bits.push(`${truncation.downstreamCollapsed} downstream → other`);
+  }
   note.textContent = `Large graph capped for layout (${bits.join("; ")}). Scroll to expand small flows, or filter / raise min path count.`;
 }
 
 function selectionHeadline(detail: PathDetail): string {
   if (detail.pathCount <= 1) {
-    return `${shortRepo(detail.repoFull)} → ${detail.midLabel} → ${detail.roleName}`;
+    const down = detail.downstreamRoleName
+      ? ` → ${detail.downstreamRoleName}`
+      : "";
+    return `${shortRepo(detail.repoFull)} → ${detail.midLabel} → ${detail.roleName}${down}`;
   }
   // Multi-path: prefer the most specific single field that isn't aggregated
   if (!detail.roleName.includes(",") && !detail.roleName.includes("+")) {
@@ -534,6 +722,11 @@ function selectionHeadline(detail: PathDetail): string {
 }
 
 function flowCell(row: TableRow, midKindLabel: string): string {
+  const down = row.downstreamRoleName
+    ? `
+        <span class="flow-arrow" aria-hidden="true">→</span>
+        <code title="${escapeHtml(row.downstreamRoleArn || row.downstreamRoleName)}">${escapeHtml(row.downstreamRoleName)}</code>`
+    : "";
   return `
     <div class="flow-cell">
       <span class="flow-path">
@@ -541,14 +734,14 @@ function flowCell(row: TableRow, midKindLabel: string): string {
         <span class="flow-arrow" aria-hidden="true">→</span>
         <code title="${escapeHtml(midKindLabel)}">${escapeHtml(row.mid)}</code>
         <span class="flow-arrow" aria-hidden="true">→</span>
-        <code title="${escapeHtml(row.roleArn)}">${escapeHtml(row.roleName)}</code>
+        <code title="${escapeHtml(row.roleArn)}">${escapeHtml(row.roleName)}</code>${down}
       </span>
     </div>`;
 }
 
 function renderAssumesTable() {
   const filters = readFilters();
-  const midLabel = filters.midStage === "branch" ? "Branch" : "Environment";
+  const midLabel = "Branch / env";
   let rows: TableRow[];
 
   if (activeSelection && lastSankeyModel) {
@@ -577,8 +770,10 @@ function renderAssumesTable() {
         : `${total.toLocaleString()} assumes across ${rows.length} path${rows.length === 1 ? "" : "s"} · click empty chart area or Show all to reset`;
     tableClear.hidden = false;
   } else {
-    rows = buildTableRows(assumes, filters);
-    tableTitle.textContent = `Assumes by role × repo × ${midLabel.toLowerCase()}`;
+    rows = buildTableRows(assumes, filters, chains);
+    tableTitle.textContent = filters.showChains
+      ? "Assumes by role × repo × branch/env × downstream"
+      : "Assumes by role × repo × branch/env";
     tableSub.textContent = rows.length
       ? `${rows.length} path${rows.length === 1 ? "" : "s"} · click a Sankey node or flow to focus`
       : "";
@@ -651,8 +846,20 @@ function renderDetail(detail: PathDetail | null) {
       <dt>Org</dt><dd>${escapeHtml(detail.org)}</dd>
       <dt>Repo</dt><dd>${escapeHtml(detail.repoFull)}</dd>
       <dt>${midTitle}</dt><dd>${escapeHtml(detail.midLabel)}</dd>
-      <dt>Role</dt><dd>${escapeHtml(detail.roleName)}</dd>
-      <dt>Role ARN</dt><dd>${escapeHtml(detail.roleArn)}</dd>
+      <dt>Primary role</dt><dd>${escapeHtml(detail.roleName)}</dd>
+      <dt>Account</dt><dd>${escapeHtml(accountIdFromArn(detail.roleArn) || "—")}</dd>
+      <dt>Primary role ARN</dt><dd>${escapeHtml(detail.roleArn)}</dd>
+      ${
+        detail.downstreamRoleName
+          ? `<dt>Downstream role</dt><dd>${escapeHtml(detail.downstreamRoleName)}</dd>
+      <dt>Downstream account</dt><dd>${escapeHtml(
+        detail.downstreamAccountId ||
+          accountIdFromArn(detail.downstreamRoleArn || "") ||
+          "—",
+      )}</dd>
+      <dt>Downstream ARN</dt><dd>${escapeHtml(detail.downstreamRoleArn || "—")}</dd>`
+          : ""
+      }
     </dl>
     <p class="section-label">Subjects (sample)</p>
     <ul>${subjects || "<li class='empty'>none</li>"}</ul>
@@ -662,7 +869,10 @@ function renderDetail(detail: PathDetail | null) {
 }
 
 type RenderOpts = {
-  /** While scanning: keep viewport, do not wipe detail selection. */
+  /**
+   * Keep pan/zoom/spacing (and valid selection). Used for live scan pages
+   * and filter/checkbox tweaks — full reset only on fresh scans / Reset view.
+   */
   incremental?: boolean;
 };
 
@@ -684,7 +894,7 @@ function renderAll(opts: RenderOpts = {}) {
     if (sankey) {
       sankey.render(
         { nodes: [], links: [], paths: new Map(), maxLinkValue: 1 },
-        { spacing: flowSpacing, selection: null },
+        sankeyOpts({ selection: null }),
       );
     }
     renderDetail(null);
@@ -695,7 +905,7 @@ function renderAll(opts: RenderOpts = {}) {
   setResultsChrome(true);
   ensureChart();
   tablePanel.hidden = false;
-  const model = buildSankey(assumes, filters);
+  const model = buildSankey(assumes, filters, chains);
   lastSankeyModel = model;
   if (!incremental) {
     flowSpacing = FLOW_SPACING_MIN;
@@ -716,10 +926,7 @@ function renderAll(opts: RenderOpts = {}) {
       activeSelection = null;
     }
   }
-  sankey!.render(model, {
-    spacing: flowSpacing,
-    selection: activeSelection,
-  });
+  sankey!.render(model, sankeyOpts({ selection: activeSelection }));
   setTruncationNote(model.truncation);
   if (!incremental) {
     renderDetail(null);
@@ -727,7 +934,7 @@ function renderAll(opts: RenderOpts = {}) {
   } else if (firstReveal) {
     renderDetail(null);
     viewport?.reset();
-  } else if (activeSelection) {
+  } else {
     renderDetail(activeDetail);
   }
   revealedLiveResults = true;
@@ -778,15 +985,8 @@ tableClear.addEventListener("click", () => {
   clearSankeySelection();
 });
 
-document.querySelector("#scan-form")!.addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const regions = selectedRegions();
-  if (!regions.length) {
-    setProgress("Select at least one region.", "error");
-    return;
-  }
-
-  const creds: AwsCreds = {
+function readHubCreds(): AwsCreds {
+  return {
     accessKeyId: document
       .querySelector<HTMLInputElement>("#accessKeyId")!
       .value.trim(),
@@ -797,6 +997,57 @@ document.querySelector("#scan-form")!.addEventListener("submit", async (ev) => {
       document.querySelector<HTMLInputElement>("#sessionToken")!.value.trim() ||
       undefined,
   };
+}
+
+async function resolveScanSessions(
+  signal: AbortSignal,
+): Promise<NamedSession[]> {
+  if (credMode === "accounts") {
+    const text =
+      document.querySelector<HTMLTextAreaElement>("#accountsText")!.value;
+    const parsed = parseAccountsText(text);
+    if (!parsed.ok) throw new Error(parsed.error);
+    if (parsed.warnings.length) {
+      setProgress(parsed.warnings[0]!, "");
+    }
+    return parsed.sessions;
+  }
+
+  const creds = readHubCreds();
+  if (!creds.accessKeyId || !creds.secretAccessKey) {
+    throw new Error("Access key ID and secret access key are required");
+  }
+
+  if (credMode === "single") {
+    return [{ name: "default", creds }];
+  }
+
+  const hopText =
+    document.querySelector<HTMLTextAreaElement>("#hopRoleArns")!.value;
+  const roleArns = parseRoleArnList(hopText);
+  const externalId =
+    document.querySelector<HTMLInputElement>("#externalId")!.value.trim() ||
+    undefined;
+  const stsRegion = selectedRegions()[0] || "us-east-1";
+  return resolveHubSessions({
+    hub: creds,
+    roleArns,
+    externalId,
+    region: stsRegion,
+    signal,
+    onProgress: (status) => setProgress(status),
+  });
+}
+
+document.querySelector("#scan-form")!.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const regions =
+    credMode === "accounts" ? [] : selectedRegions();
+  if (credMode !== "accounts" && !regions.length) {
+    setProgress("Select at least one region.", "error");
+    return;
+  }
+
   const days =
     Number(document.querySelector<HTMLInputElement>("#days")!.value) || 30;
 
@@ -806,11 +1057,21 @@ document.querySelector("#scan-form")!.addEventListener("submit", async (ev) => {
   cancelBtn.disabled = false;
   revealedLiveResults = false;
   assumes = [];
+  chains = [];
   renderAll();
-  setProgress(`Starting ${regions.length} region(s)…`);
+  setProgress(`Resolving credentials…`);
 
   try {
-    assumes = await scanGitHubAssumes(creds, {
+    const sessions = await resolveScanSessions(abortCtrl.signal);
+    const regionPasses = sessions.reduce(
+      (n, s) => n + (s.regions?.length || regions.length || 0),
+      0,
+    );
+    setProgress(
+      `Starting ${sessions.length} session(s) × ${regionPasses} region pass(es)…`,
+    );
+
+    const result = await scanSessions(sessions, {
       days,
       regions,
       signal: abortCtrl.signal,
@@ -819,15 +1080,15 @@ document.querySelector("#scan-form")!.addEventListener("submit", async (ev) => {
           p.region && p.regionTotal
             ? ` [${p.regionIndex}/${p.regionTotal}]`
             : "";
+        const session = p.session ? ` ${p.session}` : "";
         setProgress(
-          `${p.status}${scope} · pages=${p.pages} raw=${p.rawEvents} github=${p.githubEvents}`,
+          `${p.status}${session}${scope} · pages=${p.pages} raw=${p.rawEvents} github=${p.githubEvents} chains=${p.chainEvents}`,
         );
       },
       onBatch: (_batch, allSoFar) => {
         assumes = allSoFar as ParsedAssume[];
         const firstData = !revealedLiveResults && assumes.length > 0;
         if (firstData) {
-          // Immediate first paint so the Flow appears as soon as we have rows.
           flushLiveRender();
           setCredsCollapsed(true);
           document
@@ -837,12 +1098,18 @@ document.querySelector("#scan-form")!.addEventListener("submit", async (ev) => {
           scheduleLiveRender();
         }
       },
+      onChainBatch: (_batch, allSoFar) => {
+        chains = allSoFar as ParsedChainAssume[];
+        scheduleLiveRender();
+      },
     });
+    assumes = result.assumes;
+    chains = result.chains;
     didScan = true;
     flushLiveRender();
     setProgress(
       assumes.length
-        ? `Found ${assumes.length} GitHub OIDC assume event(s) across ${regions.length} region(s).`
+        ? `Found ${assumes.length} OIDC assume(s), ${chains.length} chain(s) across ${sessions.length} session(s) / ${regionPasses} region pass(es).`
         : "Scan finished — no GitHub OIDC assumes in this window/regions.",
       assumes.length ? "ok" : "",
     );
@@ -852,14 +1119,14 @@ document.querySelector("#scan-form")!.addEventListener("submit", async (ev) => {
       flushLiveRender();
       setProgress(
         assumes.length
-          ? `Cancelled — showing ${assumes.length} assume(s) collected so far.`
+          ? `Cancelled — showing ${assumes.length} assume(s), ${chains.length} chain(s) so far.`
           : "Cancelled.",
         assumes.length ? "ok" : "",
       );
     } else {
       const msg = err instanceof Error ? err.message : String(err);
       const hint = /AccessDenied|not authorized|Unauthorized/i.test(msg)
-        ? " — grant cloudtrail:LookupEvents on this identity."
+        ? " — grant cloudtrail:LookupEvents (and sts:AssumeRole for hops)."
         : "";
       setProgress(`Error: ${msg}${hint}`, "error");
       if (assumes.length) flushLiveRender();
@@ -876,13 +1143,19 @@ cancelBtn.addEventListener("click", () => {
 });
 
 for (const id of [
-  "midStage",
   "roleFilter",
   "minCount",
-  "hideUnknownMid",
+  "maxCount",
+  "showChains",
+  "hideLabels",
 ]) {
-  document.querySelector(`#${id}`)!.addEventListener("change", () => renderAll());
+  document
+    .querySelector(`#${id}`)!
+    .addEventListener("change", () => renderAll({ incremental: true }));
 }
+document.querySelector("#maxCount")!.addEventListener("input", () => {
+  renderAll({ incremental: true });
+});
 
 let filterInputTimer: number | null = null;
 for (const el of [orgFilter, repoFilter]) {
@@ -890,7 +1163,7 @@ for (const el of [orgFilter, repoFilter]) {
     if (filterInputTimer != null) clearTimeout(filterInputTimer);
     filterInputTimer = window.setTimeout(() => {
       filterInputTimer = null;
-      renderAll();
+      renderAll({ incremental: true });
     }, 200);
   });
 }
@@ -898,7 +1171,10 @@ for (const el of [orgFilter, repoFilter]) {
 exportCsvBtn.addEventListener("click", () => {
   if (!assumes.length) return;
   const filters = readFilters();
-  const csv = toCsv(buildTableRows(assumes, filters), filters.midStage);
+  const csv = toCsv(
+    buildTableRows(assumes, filters, chains),
+    filters.midStage,
+  );
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -909,12 +1185,13 @@ exportCsvBtn.addEventListener("click", () => {
 });
 
 window.addEventListener("resize", () => {
-  // ECharts listens internally; also reflow after CSS viewport changes
   const el = document.querySelector<HTMLElement>("#sankey");
   if (el && sankey) {
-    // trigger resize via re-render of current model only when we have assumes
     if (assumes.length) {
-      sankey.render(buildSankey(assumes, readFilters()));
+      sankey.render(
+        buildSankey(assumes, readFilters(), chains),
+        sankeyOpts({ selection: activeSelection }),
+      );
     }
   }
 });
